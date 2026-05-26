@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# macOS
+.DS_Store
+*.swp
+*.swo
+
+# IDE
+.idea/
+.vscode/
+*.xcodeproj/
+
+# Tests
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Output
+output/

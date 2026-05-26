@@ -1,0 +1,38 @@
+name: Bug Report / 问题报告
+description: Report a bug to help us improve
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to fill out this bug report!
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened? / 发生了什么？
+      description: Also tell us what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: ipa-info
+    attributes:
+      label: IPA / App Info
+      description: App name, version, source (App Store / TestFlight / other)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output / 相关输出
+      description: Please copy and paste any relevant log output.
+      render: shell
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 环境
+      description: macOS version, Python version, Xcode version
+      value: |
+        - macOS:
+        - Python:
+        - Xcode:
+    validations:
+      required: true
