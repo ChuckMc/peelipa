@@ -48,4 +48,6 @@ jobs:
         run: bash -n install.sh
 
       - name: Verify peelipa runs
-        run: python3 peelipa.py --help
+        run: |
+          python3 peelipa.py --help
+          python3 peelipa.py --help | grep -q -- "--swift" && echo "swift flag: OK"

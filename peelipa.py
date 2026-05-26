@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-peelipa — IPA 脱壳 & ObjC 头文件导出工具
+peelipa — IPA 脱壳 & ObjC/Swift 头文件导出工具
 
 功能:
   1. 解析 .ipa 文件，检测 Mach-O 是否已解密
-  2. 若已解密 → class-dump 导出头文件 + 重新打包
-  3. 若未解密 → 提示并提供替换解密的二进制指引
+  2. 若已解密 → class-dump 导出 ObjC 头文件 + 重新打包
+  3. 通过 nm + swift-demangle 提取 Swift 符号并生成接口文件
+  4. 若未解密 → 提示并提供替换解密的二进制指引
 
 依赖:
   - Python 3 (macOS 自带)
   - class-dump: https://github.com/nygard/class-dump
-  - Xcode Command Line Tools (otool, lipo)
+  - Xcode Command Line Tools (otool, lipo, nm, swift-demangle)
 """
 
 import argparse
@@ -374,9 +375,244 @@ def handle_encrypted_ipa(macho_path: Path, app_dir: Path, enc_info: dict):
     return False
 
 
+# ── Swift 接口导出 ─────────────────────────────────────────────────────
+
+SWIFT_DEMANGLE_CACHE: dict[str, str] = {}
+
+
+def swift_demangle(mangled: str) -> str:
+    """Demangle a Swift symbol using Xcode's swift-demangle."""
+    if mangled in SWIFT_DEMANGLE_CACHE:
+        return SWIFT_DEMANGLE_CACHE[mangled]
+    try:
+        result = subprocess.run(
+            ["xcrun", "swift-demangle", mangled],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0:
+            # Output: "$sFooBar ---> Foo.Bar"
+            parts = result.stdout.strip().split("---> ")
+            if len(parts) == 2:
+                demangled = parts[1].strip()
+                SWIFT_DEMANGLE_CACHE[mangled] = demangled
+                return demangled
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    SWIFT_DEMANGLE_CACHE[mangled] = mangled
+    return mangled
+
+
+def extract_swift_symbols(macho_path: Path) -> dict:
+    """
+    Use nm + swift-demangle to extract Swift symbols from a Mach-O binary.
+    Returns dict with categorized symbols:
+      {
+        "classes": {"ClassName": [methods...]},
+        "structs": {"StructName": [methods...]},
+        "enums":   {"EnumName": [cases...]},
+        "protocols": {"ProtocolName": [methods...]},
+        "extensions": {"TypeName": [methods...]},
+      }
+    """
+    categories: dict[str, dict[str, list]] = {
+        "classes": {}, "structs": {}, "enums": {},
+        "protocols": {}, "extensions": {},
+    }
+
+    try:
+        nm_output = subprocess.check_output(
+            ["nm", "-arch", "arm64", str(macho_path)],
+            stderr=subprocess.STDOUT, timeout=60,
+        ).decode("utf-8", errors="replace")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        try:
+            nm_output = subprocess.check_output(
+                ["nm", str(macho_path)],
+                stderr=subprocess.STDOUT, timeout=60,
+            ).decode("utf-8", errors="replace")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+            warn("nm 执行失败，跳过 Swift 符号提取")
+            return categories
+
+    # Extract all mangled Swift symbols
+    swift_symbols: dict[str, str] = {}
+    for line in nm_output.splitlines():
+        # Match Swift mangled names: _$s... or $s...
+        match = re.search(r'[_\$]*\$s[A-Za-z0-9_$.]+', line)
+        if match:
+            mangled = match.group(0)
+            if mangled.startswith("_") and mangled[1:].startswith("$"):
+                mangled = mangled[1:]
+            demangled = swift_demangle(mangled)
+            swift_symbols[mangled] = demangled
+
+    # Extract all mangled Swift symbols from nm output
+    # Filter to keep only user-facing methods (not metadata, witnesses, descriptors, etc.)
+    classes: dict[str, list[str]] = {}
+    structs: dict[str, list[str]] = {}
+    protocols: dict[str, list[str]] = {}
+
+    # Patterns for internal/non-user symbols
+    INTERNAL_PATTERNS = re.compile(
+        r"(descriptor|witness|thunk|metadata|lookup|outlined|"
+        r"field offset|key path|default argument|"
+        r"variable initialization|method lookup|direct field|"
+        r"class metadata|protocol conformance|base conformance|"
+        r"associated type|nominal type|module descriptor|"
+        r"protocol requirements|reflection metadata|value witness|"
+        r"lazy |resume\.\d+|_ivar_destroyer|method descriptor|"
+        r"storeEnumTag|getEnumTag|destructiveInject|destructiveProject|"
+        r"enum case for|metaclass for|method lookup function|"
+        r"type metadata accessor|type metadata for"
+        r")"
+    )
+
+    for line in nm_output.splitlines():
+        match = re.search(r'[_\$]*\$s[A-Za-z0-9_$.]+', line)
+        if not match:
+            continue
+        mangled = match.group(0)
+        if mangled.startswith("_") and mangled[1:].startswith("$"):
+            mangled = mangled[1:]
+
+        demangled = swift_demangle(mangled)
+        if demangled.startswith(("Swift.", "Foundation.", "ObjectiveC.")):
+            continue
+        if INTERNAL_PATTERNS.search(demangled):
+            continue
+        if " in " in demangled or " with unmangled " in demangled:
+            continue
+
+        # Parse: "Module.TypeName.method(...)" or "@objc Module.TypeName.method(...)"
+        clean = demangled.replace("@objc ", "")
+        # Find the type name: it's the part right before the method name
+        # Strategy: split by ".", find elements that start with uppercase
+        parts_dot = clean.split(".")
+        method_part_parts = [p for p in parts_dot if "(" in p or p.startswith("__") or p[0].islower() or p[0] == "("]
+        if not method_part_parts:
+            continue
+
+        # Type name candidates are parts before the first method-like part
+        first_method_idx = len(parts_dot)
+        for i, p in enumerate(parts_dot):
+            if "(" in p or (p and p[0].islower() and not p.startswith("init")):
+                first_method_idx = i
+                break
+
+        candidates = [p for p in parts_dot[:first_method_idx] if p and p[0].isupper()]
+        if not candidates:
+            # Fallback: try the module name
+            module = parts_dot[0] if parts_dot else ""
+            if module and module[0].isupper():
+                candidates = [module]
+
+        type_name = candidates[-1] if candidates else ""
+        if not type_name or type_name == clean:
+            continue
+
+        # Skip primitive types (Int, String, Bool, etc.)
+        if type_name in ("Int", "String", "Bool", "Double", "Float", "Array", "Dictionary", "Set", "Optional"):
+            continue
+
+        if "Protocol" in type_name:
+            protocols.setdefault(type_name, [])
+            protocols[type_name].append(clean)
+        else:
+            classes.setdefault(type_name, [])
+            classes[type_name].append(clean)
+
+    # Deduplicate within each type
+    for d in (classes, protocols):
+        for type_name in list(d.keys()):
+            d[type_name] = list(dict.fromkeys(d[type_name]))
+
+    return {
+        "classes": dict(classes),
+        "structs": dict(structs),
+        "enums": {},
+        "protocols": dict(protocols),
+        "extensions": {},
+    }
+
+
+def generate_swift_interface(macho_path: Path, output_path: Path) -> bool:
+    """
+    Generate a .swiftinterface-style stub file from a Mach-O binary.
+    Uses nm + swift-demangle to extract and categorize Swift symbols.
+    """
+    info("正在提取 Swift 符号... (nm + swift-demangle)")
+    symbols = extract_swift_symbols(macho_path)
+
+    total = sum(len(v) for v in symbols.values())
+    if total == 0:
+        warn("未检测到 Swift 符号（可能不含 Swift 代码，或需指定架构）")
+        return False
+
+    lines = [
+        "//",
+        f"//  peelipa — Swift Interface Stub",
+        f"//  Generated from: {macho_path.name}",
+        f"//  This is a best-effort reconstruction from symbol information.",
+        f"//  Parsed {total} symbols across {sum(1 for v in symbols.values() if v)} types.",
+        "//",
+        "",
+        "import Foundation",
+        "",
+    ]
+
+    # Classes
+    for class_name, methods in sorted(symbols.get("classes", {}).items()):
+        lines.append(f"// MARK: - {class_name}")
+        lines.append(f"class {class_name} {{")
+        seen: set[str] = set()
+        for m in methods:
+            # Strip module prefix (Module.TypeName.method -> method)
+            parts = m.split(".")
+            try:
+                idx = next(i for i, p in enumerate(parts) if p == class_name)
+                short = ".".join(parts[idx+1:])
+            except (StopIteration, IndexError):
+                short = m
+            if short in seen:
+                continue
+            seen.add(short)
+            lines.append(f"    // {short}")
+        lines.append("}")
+        lines.append("")
+
+    # Protocols
+    for proto_name, methods in sorted(symbols.get("protocols", {}).items()):
+        lines.append(f"// MARK: - {proto_name}")
+        lines.append(f"protocol {proto_name} {{")
+        seen = set()
+        for m in methods:
+            parts = m.split(".")
+            try:
+                idx = next(i for i, p in enumerate(parts) if p == proto_name)
+                short = ".".join(parts[idx+1:])
+            except (StopIteration, IndexError):
+                short = m
+            if short in seen:
+                continue
+            seen.add(short)
+            lines.append(f"    // {short}")
+        lines.append("}")
+        lines.append("")
+
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+    success(f"Swift 接口存根已生成: {output_path}")
+    info(f"  检测到 {total} 个符号，{sum(1 for v in symbols.values() if v)} 个类型")
+    return True
+
+
+def extract_swift_interface(macho_path: Path, output_path: Path) -> bool:
+    """Wrapper: extract Swift interface from Mach-O binary."""
+    return generate_swift_interface(macho_path, output_path)
+
+
 # ── 主逻辑 ────────────────────────────────────────────────────────────
 
-def process_ipa(ipa_path: Path, output_dir: Path, force: bool = False, no_repack: bool = False) -> tuple:
+def process_ipa(ipa_path: Path, output_dir: Path, force: bool = False, no_repack: bool = False, swift: bool = False) -> tuple:
     """处理一个 IPA 文件的主流程。返回 (ok, app_output, headers_dir, unsigned_ipa_path)."""
     ipa_name = ipa_path.stem
     app_output = output_dir / ipa_name
@@ -441,12 +677,9 @@ def process_ipa(ipa_path: Path, output_dir: Path, force: bool = False, no_repack
         else:
             info("跳过重新打包 (--no-repack)")
 
-        # ── 5. class-dump 导出头文件 ──
+        # ── 5. class-dump 导出 ObjC 头文件 ──
         info(f"正在导出 ObjC 头文件...")
         header_output.mkdir(parents=True, exist_ok=True)
-
-        # 如果 Mach-O 在子目录中（比如 Watch 或 PlugIns），用主二进制
-        # 这里用从 Plist 找到的主二进制
         dump_success = run_class_dump(macho_path, header_output)
 
         # 如果是 fat binary，尝试 thin 到 arm64 再 dump
@@ -456,9 +689,7 @@ def process_ipa(ipa_path: Path, output_dir: Path, force: bool = False, no_repack
             try:
                 subprocess.run(
                     ["lipo", str(macho_path), "-thin", "arm64", "-output", str(thin_path)],
-                    capture_output=True,
-                    timeout=30,
-                    check=True,
+                    capture_output=True, timeout=30, check=True,
                 )
                 run_class_dump(thin_path, header_output)
                 thin_path.unlink(missing_ok=True)
@@ -467,13 +698,28 @@ def process_ipa(ipa_path: Path, output_dir: Path, force: bool = False, no_repack
             except subprocess.TimeoutExpired:
                 warn("lipo 超时")
 
+        # ── 6. Swift 接口导出 ──
+        swift_output: Optional[Path] = None
+        if swift:
+            info("正在导出 Swift 接口...")
+            swift_output = app_output / f"{ipa_name}.swiftinterface"
+            if not extract_swift_interface(macho_path, swift_output):
+                swift_output = None
+
+        if header_output.exists():
+            h_count = len(list(header_output.glob("*.h")))
+            if h_count > 0:
+                success(f"导出了 {h_count} 个 ObjC 头文件")
+            else:
+                warn("class-dump 未导出任何头文件（可能只含 Swift 代码）")
+
         print()
         success(f"处理完成!")
         info(f"脱壳 IPA: {unsigned_ipa}")
-        info(f"头文件目录: {header_output}")
-        if header_output.exists():
-            h_count = len(list(header_output.glob("*.h")))
-            info(f"头文件数量: {h_count}")
+        if header_output.exists() and any(header_output.glob("*.h")):
+            info(f"头文件目录: {header_output}")
+        if swift_output:
+            info(f"Swift 接口: {swift_output}")
         print()
 
         return True, app_output, header_output, unsigned_ipa
@@ -518,9 +764,8 @@ def generate_report(
     return report
 
 
-def process_xcarchive(archive_path: Path, output_dir: Path, force: bool = False, no_repack: bool = False) -> tuple:
+def process_xcarchive(archive_path: Path, output_dir: Path, force: bool = False, no_repack: bool = False, swift: bool = False) -> tuple:
     """处理 .xcarchive 文件。返回 (ok, app_output, headers_dir, unsigned_ipa_path)."""
-    """处理 .xcarchive 文件。"""
     info(f"检测到 .xcarchive 格式, 正在适配...")
     # xcarchive 结构: Products/Applications/*.app
     products = archive_path / "Products" / "Applications"
@@ -564,6 +809,13 @@ def process_xcarchive(archive_path: Path, output_dir: Path, force: bool = False,
     info("正在导出 ObjC 头文件...")
     header_output.mkdir(parents=True)
     run_class_dump(macho_path, header_output)
+
+    # Swift 接口导出
+    swift_output: Optional[Path] = None
+    if swift:
+        swift_output = app_output / f"{archive_name}.swiftinterface"
+        if not extract_swift_interface(macho_path, swift_output):
+            swift_output = None
 
     # xcarchive 打包成 IPA
     if not no_repack:
@@ -617,6 +869,8 @@ def main():
                         help="导出 Markdown 格式头文件摘要")
     parser.add_argument("--stats", action="store_true",
                         help="显示类/协议/方法的统计信息")
+    parser.add_argument("--swift", action="store_true",
+                        help="导出 Swift 接口存根（通过 nm + swift-demangle）")
 
     args = parser.parse_args()
 
@@ -642,9 +896,13 @@ def main():
 
     # 处理
     if file_path.suffix == ".xcarchive":
-        ok, app_output, headers_dir, unsigned = process_xcarchive(file_path, output_dir, args.force, args.no_repack)
+        ok, app_output, headers_dir, unsigned = process_xcarchive(
+            file_path, output_dir, args.force, args.no_repack, args.swift,
+        )
     else:
-        ok, app_output, headers_dir, unsigned = process_ipa(file_path, output_dir, args.force, args.no_repack)
+        ok, app_output, headers_dir, unsigned = process_ipa(
+            file_path, output_dir, args.force, args.no_repack, args.swift,
+        )
 
     if not ok:
         sys.exit(1)

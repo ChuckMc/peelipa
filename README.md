@@ -35,8 +35,8 @@
 </p>
 
 <h1 align="center">🔍 peelipa</h1>
-<p align="center"><strong>IPA Decryption & Objective-C Header Export — One command, from encrypted IPA to readable headers.</strong></p>
-<p align="center"><strong>IPA 脱壳 & ObjC 头文件导出工具 — 一行命令，从加密 IPA 到可读的源码参考。</strong></p>
+<p align="center"><strong>IPA Decryption & Header Export — Objective-C + Swift, one command.</strong></p>
+<p align="center"><strong>IPA 脱壳 & 头文件导出工具 — 同时支持 ObjC 和 Swift，一行搞定。</strong></p>
 
 <br>
 
@@ -55,6 +55,7 @@
 | 🔐 **Encryption Detection** | 加密检测 | Auto-detect Mach-O cryptid status via `otool` |
 | 🏗️ **Header Export** | 头文件导出 | Dump all ObjC headers via `class-dump` |
 | 📦 **Auto Repack** | 自动打包 | Repack decrypted IPA without signature |
+| 💎 **Swift Interface** | Swift 接口导出 | Extract Swift symbols via `nm` + `swift-demangle` |
 | 🗂️ **Multi-format** | 多格式支持 | Support `.ipa` and `.xcarchive` |
 | 🖥️ **Fat Binary** | 胖二进制处理 | Auto thin to arm64 when needed |
 | 📊 **Class Statistics** | 类统计 | Count exported classes, methods, protocols |
@@ -78,25 +79,28 @@ chmod +x install.sh
 
 ```bash
 # Basic — decrypt / dump headers / repack
-dumptool path/to/App.ipa
+peelipa path/to/App.ipa
 
 # Specify output directory
-dumptool path/to/App.ipa -o ~/Desktop/dump_output
+peelipa path/to/App.ipa -o ~/Desktop/dump_output
 
 # Force overwrite
-dumptool path/to/App.ipa -f
+peelipa path/to/App.ipa -f
 
 # Headers only, no repack
-dumptool path/to/App.ipa --no-repack
+peelipa path/to/App.ipa --no-repack
 
 # Markdown summary with class statistics
-dumptool path/to/App.ipa --markdown
+peelipa path/to/App.ipa --markdown
 
 # Machine-readable JSON output
-dumptool path/to/App.ipa --json
+peelipa path/to/App.ipa --json
+
+# Extract Swift interface stubs too
+peelipa path/to/App.ipa --swift
 
 # Process xcarchive
-dumptool path/to/App.xcarchive
+peelipa path/to/App.xcarchive
 ```
 
 ### Output Structure / 输出结构
@@ -104,10 +108,11 @@ dumptool path/to/App.xcarchive
 ```
 output/
 └── AppName/
-    ├── AppName-unsigned.ipa      # Decrypted IPA (unsigned)
-    ├── AppName-summary.md         # Markdown catalog (with --markdown)
-    ├── AppName-report.json        # JSON report (with --json)
-    └── Headers/                   # ObjC header files
+    ├── AppName-unsigned.ipa         # Decrypted IPA (unsigned)
+    ├── AppName-summary.md           # Markdown catalog (with --markdown)
+    ├── AppName-report.json          # JSON report (with --json)
+    ├── AppName.swiftinterface       # Swift interface stub (with --swift)
+    └── Headers/                     # ObjC header files
         ├── AppDelegate.h
         ├── ViewController.h
         ├── SomeClass.h
@@ -124,9 +129,9 @@ output/
 | Repack to IPA | ✅ Automatic | ❌ Manual zip |
 | xcarchive support | ✅ Native | ❌ Extract manually |
 | Fat binary handling | ✅ Auto thin | ❌ Manual `lipo` |
+| **Swift interface** | ✅ `--swift` | ❌ N/A |
 | Class/Protocol/Method stats | ✅ `--stats` / `--markdown` | ❌ N/A |
 | JSON report | ✅ `--json` | ❌ N/A |
-| Progress display | ✅ Rich spinner | ❌ Silent |
 
 ---
 
@@ -144,6 +149,7 @@ otool -l → Check LC_ENCRYPTION_INFO cryptid
     ├── cryptid=0 (decrypted)
     │       │
     │       ├── class-dump -H -o Headers/   ◄── ObjC headers
+    │       ├── nm + swift-demangle         ◄── Swift interface (--swift)
     │       ├── Remove _CodeSignature
     │       └── zip → AppName-unsigned.ipa  ◄── Decrypted IPA
     │
@@ -159,19 +165,37 @@ otool -l → Check LC_ENCRYPTION_INFO cryptid
 | ✅ **Decrypted** / 已解密 | `0` | Headers exported + IPA repacked |
 | ❌ **Encrypted** / ��加密 | `1` | Guide shown for binary replacement |
 
+### Swift Interface Export
+
+```bash
+peelipa App.ipa --swift
+# Output: output/AppName/AppName.swiftinterface
+```
+
+Generates a `.swiftinterface` stub from binary symbols via `nm` + `swift-demangle` — showing class declarations, protocol declarations, and method signatures for the Swift portions of the app.
+
 For encrypted IPAs (e.g., directly from App Store):
 
 1. **Option A (Jailbroken device)**: Use `dumpdecrypted` or `frida-ios-dump` to get decrypted binary
-2. **Option B (Already decrypted)**: Replace the encrypted binary in `.app` and re-run `dumptool`
+2. **Option B (Already decrypted)**: Replace the encrypted binary in `.app` and re-run `peelipa`
 
 ---
 
 ## ⚙️ Advanced Usage / 高级用法
 
+### Swift Interface Export
+
+```bash
+peelipa App.ipa --swift
+# Output: output/AppName/AppName.swiftinterface
+```
+
+Generates a `.swiftinterface` stub from binary symbols via `nm` + `swift-demangle` — showing class declarations, protocol declarations, and method signatures for the Swift portions of the app.
+
 ### JSON Report
 
 ```bash
-dumptool App.ipa --json
+peelipa App.ipa --json
 # Output: output/AppName/AppName-report.json
 ```
 
@@ -192,7 +216,7 @@ dumptool App.ipa --json
 ### Markdown Summary
 
 ```bash
-dumptool App.ipa --markdown
+peelipa App.ipa --markdown
 # Output: output/AppName/AppName-summary.md
 ```
 
@@ -201,7 +225,7 @@ Generates a browsable catalog with class hierarchy, method lists, and protocol r
 ### Headers Only
 
 ```bash
-dumptool App.ipa --no-repack
+peelipa App.ipa --no-repack
 ```
 
 Skips the unsigned IPA repack step when you only need the headers.
@@ -209,7 +233,7 @@ Skips the unsigned IPA repack step when you only need the headers.
 ### Process xcarchive
 
 ```bash
-dumptool App.xcarchive
+peelipa App.xcarchive
 ```
 
 ---
@@ -219,7 +243,7 @@ dumptool App.xcarchive
 | Tool | Purpose | Bundled? |
 |------|---------|----------|
 | Python 3 | Runtime | macOS built-in |
-| Xcode CLT | `otool`, `lipo` | `install.sh` checks |
+| Xcode CLT | `otool`, `lipo`, `nm`, `swift-demangle` | `install.sh` checks |
 | class-dump | Header export | ✅ Auto-compiled by `install.sh` |
 
 ---
@@ -231,10 +255,10 @@ dumptool App.xcarchive
 pytest tests/
 
 # With coverage
-pytest tests/ --cov=dumptool --cov-report=term-missing
+pytest tests/ --cov=peelipa --cov-report=term-missing
 
 # Lint
-ruff check dumptool.py
+ruff check peelipa.py
 ```
 
 ---
@@ -251,7 +275,7 @@ ruff check dumptool.py
 
 - Unsigned IPAs **cannot be installed** on non-jailbroken devices
 - Only the **main binary** is analyzed; embedded frameworks are not class-dumped
-- Pure Swift code **cannot** produce ObjC headers via class-dump
+- Pure Swift code **cannot** produce ObjC headers via class-dump (use `--swift` for Swift symbols)
 - This tool is intended for **learning and research purposes only**
 
 ---
@@ -261,7 +285,7 @@ ruff check dumptool.py
 PRs are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 **Ideas for contribution:**
-- Add Swift header stub generation
+- ~~Add Swift header stub generation~~ ✅ Done
 - Support embedded framework dump
 - Integration with Hopper/Ghidra
 - Web UI for browsing headers
